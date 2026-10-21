@@ -1,0 +1,227 @@
+#!/bin/sh
+# Load the extension in a throwaway headless GNOME Shell and run
+# tools/shell-test.js inside it. Settings (keyfile backend) and data live in
+# tests/output/shell, caches in /tmp, so the running session is never touched.
+#
+# Usage: make shell-test        (results in tests/output/shell)
+#        tools/shell-test.sh two-monitors
+#                               (the same session on two monitors, with the
+#                               checks for that; results in
+#                               tests/output/shell-two-monitors)
+#        tools/shell-test.sh dock
+#                               (only the dock's checks, on one monitor;
+#                               results in tests/output/shell)
+set -eu
+
+SUITE="${1:-main}"
+cd "$(dirname "$0")/.."
+REPO="$PWD"
+ROOT="$REPO/tests/output/shell"
+MONITORS="--virtual-monitor 1920x1080"
+if [ "$SUITE" = two-monitors ]; then
+    # The main monitor and a smaller one beside it.
+    ROOT="$REPO/tests/output/shell-two-monitors"
+    MONITORS="$MONITORS --virtual-monitor 1280x1024"
+fi
+# (Elsewhere when asked: out of a container, say, the repository read-only.)
+ROOT="$REPO/tests/output/probe-${PROBE_LABEL:-probe}"
+# As a distribution has it (ATELIER_SHELL_MODE=ubuntu: Ubuntu's look, and
+# its own extensions, with its dock and desktop icons turned off, as
+# Atelier's README says).
+MODE=""
+DISABLED="@as []"
+ICONS=""
+if [ -n "${ATELIER_SHELL_MODE:-}" ]; then
+    MODE="--mode=$ATELIER_SHELL_MODE"
+    DISABLED="['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com']"
+    ICONS="icon-theme='Yaru'"
+fi
+# Apps' tray icons come through the AppIndicator extension, when it is
+# installed (Debian's and Ubuntu's uuid, or the one from extensions.gnome.org).
+TRAY=""
+if [ "$SUITE" = main ]; then
+    TRAY=", 'ubuntu-appindicators@ubuntu.com', 'appindicatorsupport@rgcjonas.gmail.com'"
+fi
+# Only a shell that still has X11 (48) is told to go without it.
+NO_X11=""
+if gnome-shell --help 2>&1 | grep -q -- '--no-x11'; then
+    NO_X11="--no-x11"
+fi
+UUID="atelier@local"
+BG=/usr/share/backgrounds/gnome
+
+rm -rf "$ROOT"
+mkdir -p "$ROOT/config/glib-2.0/settings" "$ROOT/data/gnome-shell/extensions" "$ROOT/bin"
+# Sockets' paths have to fit in 108 bytes, too few under a deep checkout (a
+# git worktree, say): the runtime dir, with the Wayland socket, and the
+# cache are in /tmp. (Without its socket, an ibus-daemon ate memory without
+# end and outlived the session.)
+RUNTIME=$(mktemp -d)
+CACHE=$(mktemp -d)
+# PROBE: Atelier unless PROBE_NO_ATELIER; the user's other extensions as
+# read-only symlinks (PROBE_EXTS, space-separated uuids, in the user's order).
+ENABLED=""
+for uuid in ${PROBE_EXTS:-}; do
+    if [ "$uuid" = "$UUID" ]; then
+        [ -n "${PROBE_NO_ATELIER:-}" ] && continue
+        ln -s "$REPO" "$ROOT/data/gnome-shell/extensions/$UUID"
+    elif [ "$uuid" = tilingshell@ferrarodomenico.com ] && [ -z "${PROBE_TILING_AS_IS:-}" ]; then
+        # A private copy: GlobalState.get() recurses under the keyfile
+        # backend (its own 'changed' while constructing), not in the session.
+        cp -r "$HOME/.local/share/gnome-shell/extensions/$uuid" "$ROOT/data/gnome-shell/extensions/$uuid"
+        sed -i 's/^    super();$/    super(); _GlobalState._instance = this;/' "$ROOT/data/gnome-shell/extensions/$uuid/utils/globalState.js"
+        grep -c '_GlobalState._instance = this' "$ROOT/data/gnome-shell/extensions/$uuid/utils/globalState.js"
+    elif [ -d "$HOME/.local/share/gnome-shell/extensions/$uuid" ]; then
+        ln -s "$HOME/.local/share/gnome-shell/extensions/$uuid" "$ROOT/data/gnome-shell/extensions/$uuid"
+    fi
+    ENABLED="$ENABLED${ENABLED:+, }'$uuid'"
+done
+
+# The helper services the session starts (calendar, accounts, files...)
+# could outlive it; they go with it, also when the test is stopped, and so
+# do its runtime dir and cache. (It gets no input method at all.)
+cleanup() {
+    for dir in /proc/[0-9]*; do
+        if grep -qzxF "ATELIER_TEST_OUTPUT=$ROOT" "$dir/environ" 2>/dev/null; then
+            kill "${dir#/proc/}" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$RUNTIME" "$CACHE"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+printf '#!/bin/sh\nexit 0\n' > "$ROOT/bin/ibus-daemon"
+chmod +x "$ROOT/bin/ibus-daemon"
+
+# A deliberately hostile, outdated shell theme: the switcher must stay usable.
+mkdir -p "$ROOT/data/themes/Hostile/gnome-shell"
+cat > "$ROOT/data/themes/Hostile/gnome-shell/gnome-shell.css" <<'CSS'
+stage { color: #ff00ff; font-size: 22pt; font-family: serif; }
+StLabel { color: #00ff00; }
+StBoxLayout { spacing: 40px; padding: 30px; background-color: rgba(255, 0, 0, 0.5); }
+StButton { background-color: yellow; border: 5px solid red; border-radius: 0; }
+#panel { background-color: orange; }
+CSS
+
+# A GTK theme with a GTK 4 version, for the ~/.config/gtk-4.0 links.
+for f in gtk-3.0/gtk.css gtk-4.0/gtk.css gtk-4.0/gtk-dark.css gtk-4.0/assets/check.svg; do
+    mkdir -p "$(dirname "$ROOT/data/themes/Modern/$f")"
+    echo "/* $f */" > "$ROOT/data/themes/Modern/$f"
+done
+
+# Adwaita-dark, which a profile names, comes with gnome-themes-extra, which
+# not every system has (Ubuntu 26.04 doesn't); GTK has no such theme built in.
+if [ ! -f /usr/share/themes/Adwaita-dark/gtk-3.0/gtk.css ]; then
+    mkdir -p "$ROOT/data/themes/Adwaita-dark/gtk-3.0"
+    echo "/* Adwaita-dark */" > "$ROOT/data/themes/Adwaita-dark/gtk-3.0/gtk.css"
+fi
+
+# Without GDM (in a container), the shell can't lock the screen and says so
+# in a notification at its first start, which the island would show over
+# the tests: it has been said already.
+touch "$ROOT/data/gnome-shell/lock-warning-shown"
+
+# BG Changer's library with the wallpaper currently on the desktop.
+LEGACY_WALLPAPER="$ROOT/data/bg-changer/wallpapers/1234abcd-amber.jxl"
+mkdir -p "$(dirname "$LEGACY_WALLPAPER")"
+cp "$BG/amber-d.jxl" "$LEGACY_WALLPAPER"
+
+# Pictures for the Wallpapers tab
+mkdir -p "$ROOT/data/Wallpapers"
+cp "$BG/blobs-d.svg" "$ROOT/data/Wallpapers/blobs.svg"
+cp "$BG/pills-d.jxl" "$ROOT/data/Wallpapers/pills.jxl"
+
+# Claude Code's history, made up: three answers in this block, one two days ago.
+CLAUDE="$ROOT/claude"
+mkdir -p "$CLAUDE/projects/-home-test-project"
+answer() {
+    printf '{"type":"assistant","timestamp":"%s","requestId":"req_%s","sessionId":"session","message":{"id":"msg_%s","role":"assistant","usage":{"input_tokens":3,"output_tokens":%s,"cache_creation_input_tokens":1000,"cache_read_input_tokens":20000}}}\n' \
+        "$(date -u -d "$1" +%Y-%m-%dT%H:%M:%S.000Z)" "$2" "$2" "$3"
+}
+{
+    answer '-30 min' 1 500
+    answer '-20 min' 2 500
+    answer '-10 min' 3 500
+    answer '-10 min' 3 500 # streamed twice
+    answer '-2 days' 4 4000
+} > "$CLAUDE/projects/-home-test-project/session.jsonl"
+
+PROFILES="[\
+{\"id\":\"amber\",\"name\":\"Amber\",\"wallpaper\":\"$BG/amber-d.jxl\",\"colorScheme\":\"prefer-dark\",\"accentColor\":\"orange\",\"iconTheme\":\"Adwaita\"},\
+{\"id\":\"rainbow\",\"name\":\"LCD Rainbow\",\"wallpaper\":\"$BG/lcd-rainbow-d.jxl\",\"colorScheme\":\"prefer-dark\",\"accentColor\":\"auto\",\"gtkTheme\":\"Adwaita-dark\",\"font\":\"Cantarell 11\"},\
+{\"id\":\"glass\",\"name\":\"Glass Chip\",\"wallpaper\":\"$BG/glass-chip-l.jxl\",\"colorScheme\":\"prefer-light\",\"accentColor\":\"teal\",\"gtkTheme\":\"Adwaita\",\"shellTheme\":\"\"},\
+{\"id\":\"hostile\",\"name\":\"Hostile Theme\",\"wallpaper\":\"$BG/fold-d.jxl\",\"colorScheme\":\"prefer-dark\",\"shellTheme\":\"Hostile\"},\
+{\"id\":\"modern\",\"name\":\"Modern\",\"wallpaper\":\"$BG/amber-d.jxl\",\"colorScheme\":\"prefer-dark\",\"gtkTheme\":\"Modern\",\"gtk4\":true}]"
+
+cat > "$ROOT/config/glib-2.0/settings/keyfile" <<EOF
+[org/gnome/shell]
+enabled-extensions=[$ENABLED]
+disabled-extensions=$DISABLED
+
+[org/gnome/desktop/background]
+picture-uri='file://$LEGACY_WALLPAPER'
+picture-uri-dark='file://$LEGACY_WALLPAPER'
+
+[org/gnome/desktop/interface]
+color-scheme='prefer-dark'
+$ICONS
+
+[org/gnome/terminal/legacy/profiles:]
+list=['b1dcc9dd-5262-4d8d-a863-c897e6d979b9']
+default='b1dcc9dd-5262-4d8d-a863-c897e6d979b9'
+
+[org/gnome/shell/extensions/atelier]
+wallpaper-folder='$ROOT/data/Wallpapers'
+
+# Seeded as BG Changer data, so Atelier has to take it over on start.
+[org/gnome/shell/extensions/bg-changer]
+looks='$PROFILES'
+active-look='amber'
+EOF
+
+if [ -n "${PROBE_REAL_CONFIG:-}" ]; then cat "$REPO/tests/output/probe-atelier-config.keyfile" >> "$ROOT/config/glib-2.0/settings/keyfile"; else cat "$REPO/tests/output/probe-ext-config.keyfile" >> "$ROOT/config/glib-2.0/settings/keyfile"; fi
+cat "$ROOT/config/glib-2.0/settings/keyfile" | grep enabled-extensions
+status=0
+# A private runtime dir keeps the helper services this session starts away
+# from the sockets of the real session (keyring, gvfs, document portal...).
+# gvfs mounts nothing in it, so that it can be removed.
+env -u XDG_SESSION_ID -u DISPLAY -u WAYLAND_SOCKET -u GNOME_KEYRING_CONTROL -u SSH_AUTH_SOCK \
+    WAYLAND_DISPLAY=atelier-test-0 XDG_RUNTIME_DIR="$RUNTIME" GVFS_DISABLE_FUSE=1 PATH="$ROOT/bin:$PATH" \
+    XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" XDG_CACHE_HOME="$CACHE" \
+    CLAUDE_CONFIG_DIR="$CLAUDE" GSETTINGS_BACKEND=keyfile ATELIER_TEST_OUTPUT="$ROOT" ATELIER_TEST_SUITE="$SUITE" ATELIER_PROBE="${PROBE_LABEL:-probe}" PROBE_CYCLES="${PROBE_CYCLES:-3}" PROBE_ALL_AT_ONCE="${PROBE_ALL_AT_ONCE:-}" \
+    dbus-run-session -- timeout --kill-after=5 600 \
+    gnome-shell --headless $MONITORS $NO_X11 $MODE \
+        --wayland-display=atelier-test-0 --force-animations \
+        --automation-script="$REPO/tools/shell-test.js" \
+    > "$ROOT/shell.log" 2>&1 || status=$?
+
+echo "gnome-shell exited with status $status (log: $ROOT/shell.log)"
+grep -E "JS ERROR|JS WARNING|Atelier|bg-changer" "$ROOT/shell.log" | head -40 || true
+echo
+if [ -f "$ROOT/results.txt" ]; then
+    # Shutting down, the shell takes its UI down while JS still runs. What
+    # is out of it is left to the garbage collector, which can't run its
+    # handlers and says so: GNOME's actors that Atelier holds, say.
+    exit_log=$(sed -n '/Shutting down GNOME Shell/,$p' "$ROOT/shell.log")
+    if [ -z "$exit_log" ]; then
+        echo "FAIL  the shell shuts down at the end" >> "$ROOT/results.txt"
+    elif printf '%s\n' "$exit_log" | grep -m 5 -E "sweeping phase of GC|JS callback during garbage collection"; then
+        echo "FAIL  nothing is left to the garbage collector as the shell shuts down" >> "$ROOT/results.txt"
+    else
+        echo "PASS  nothing is left to the garbage collector as the shell shuts down" >> "$ROOT/results.txt"
+    fi
+    # The main loop turns a while longer then: what waited for a frame or a
+    # timeout must not run and touch the actors that are gone.
+    if [ -n "$exit_log" ]; then
+        if printf '%s\n' "$exit_log" | grep -m 5 -A 4 -E "already disposed|not in the stage"; then
+            echo "FAIL  nothing touches the UI once it is gone as the shell shuts down" >> "$ROOT/results.txt"
+        else
+            echo "PASS  nothing touches the UI once it is gone as the shell shuts down" >> "$ROOT/results.txt"
+        fi
+    fi
+    cat "$ROOT/results.txt"
+    ! grep -q '^FAIL' "$ROOT/results.txt"
+else
+    echo "No results written"
+    exit 1
+fi

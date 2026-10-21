@@ -3557,6 +3557,171 @@ function testQuitWithWorkQueued(ext) {
         'layout, places and a check still to come as the shell quits');
 }
 
+// ---- PROBE (temporary): frame gaps and enable times at unlock ----
+const PROBE = GLib.getenv('ATELIER_PROBE');
+function probeNow() {
+    return GLib.get_monotonic_time() / 1000;
+}
+function fmt(x) {
+    return Math.round(x * 10) / 10;
+}
+
+function probeInstrument(t0ref, events) {
+    const inj = new InjectionManager();
+    const mark = (name, start, end) => events.push({name, at: start - t0ref.t0, ms: end - start});
+    const timed = (obj, method, name) => {
+        if (!obj || typeof obj[method] !== 'function')
+            return;
+        inj.overrideMethod(obj, method, orig => function (...args) {
+            const s = probeNow();
+            let r;
+            try {
+                r = orig.apply(this, args);
+            } finally {
+                mark(name, s, probeNow());
+            }
+            if (r && typeof r.then === 'function')
+                r.then(() => mark(`${name} (settled)`, s, probeNow()), () => {});
+            return r;
+        });
+    };
+    const mgr = Main.extensionManager;
+    for (const ext of mgr._extensions.values()) {
+        if (!ext.stateObj)
+            continue;
+        timed(ext.stateObj, 'enable', `enable ${ext.uuid}`);
+        timed(ext.stateObj, 'disable', `disable ${ext.uuid}`);
+    }
+    timed(mgr, '_loadExtensionStylesheet', 'load ext stylesheet');
+    timed(St.Theme.prototype, 'load_stylesheet', 'St.Theme.load_stylesheet');
+    timed(St.Theme.prototype, 'unload_stylesheet', 'St.Theme.unload_stylesheet');
+    timed(St.ThemeContext.prototype, 'set_theme', 'St.ThemeContext.set_theme');
+    timed(mgr, '_sessionUpdated', 'ExtensionManager._sessionUpdated');
+    timed(Main.sessionMode, 'popMode', 'sessionMode.popMode (sync updated emission)');
+    timed(Main.screenShield, '_continueDeactivate', 'screenShield._continueDeactivate');
+    timed(Main.screenShield, '_hideLockScreen', 'screenShield._hideLockScreen');
+    timed(Main.screenShield, '_completeDeactivate', 'screenShield._completeDeactivate');
+    const blur = mgr.lookup('blur-my-shell@aunetx')?.stateObj;
+    timed(blur, '_on_session_mode_changed', 'blur-my-shell._on_session_mode_changed');
+    timed(blur, '_enable_user_session', 'blur-my-shell._enable_user_session');
+    const theme = mgr.lookup('user-theme@gnome-shell-extensions.gcampax.github.com')?.stateObj;
+    timed(theme, '_changeTheme', 'user-theme._changeTheme (Main.loadTheme)');
+    const atelier = mgr.lookup(UUID)?.stateObj;
+    if (atelier) {
+        timed(atelier, '_syncSession', 'Atelier._syncSession');
+        if (atelier.modules) {
+            inj.overrideMethod(atelier.modules, '_start', orig => function (entry) {
+                const s = probeNow();
+                try {
+                    return orig.call(this, entry);
+                } finally {
+                    mark(`Atelier module ${entry.id}`, s, probeNow());
+                }
+            });
+        }
+        if (atelier.lockModules)
+            timed(atelier.lockModules, 'disable', 'Atelier lockModules.disable');
+    }
+    const ctx = St.ThemeContext.get_for_stage(global.stage);
+    const id = ctx.connect('changed', () => events.push({name: `St.ThemeContext changed; stack: ${new Error().stack.split('\n').slice(1, 6).join(' < ')}`, at: probeNow() - t0ref.t0, ms: 0}));
+    const stSettings = St.Settings.get();
+    const ids = ['accent-color', 'color-scheme', 'font-name', 'high-contrast'].map(prop =>
+        stSettings.connect(`notify::${prop}`, () => events.push({name: `St.Settings notify::${prop}; stack: ${new Error().stack.split('\n').slice(1, 6).join(' < ')}`, at: probeNow() - t0ref.t0, ms: 0})));
+    return () => {
+        inj.clear();
+        ctx.disconnect(id);
+        ids.forEach(i => stSettings.disconnect(i));
+    };
+}
+
+async function probeCycle(cycle, label) {
+    const shield = Main.screenShield;
+    const verifiersInj = new InjectionManager();
+    verifiersInj.overrideMethod(AuthPromptModule.AuthPrompt.prototype, '_createUserVerifier', () => function () {
+        return new FakeVerifier();
+    });
+    const loginSession = shield._loginSession;
+    shield._loginSession = null;
+    // The lock side too (GNOME rebases the extensions after a disabled one).
+    const lockEvents = [];
+    const lockRef = {t0: probeNow()};
+    let restore = probeInstrument(lockRef, lockEvents);
+    shield.lock(false);
+    await waitFor(() => Main.sessionMode.isLocked, 5000);
+    await Scripting.sleep(3000);
+    restore();
+    const counts = {};
+    let lockTotal = 0;
+    for (const e of lockEvents) {
+        if (e.name.endsWith('(settled)'))
+            continue;
+        counts[e.name] = (counts[e.name] ?? 0) + 1;
+        if (/^(enable|disable) /.test(e.name))
+            lockTotal += e.ms;
+    }
+    results.push(`INFO  [${label}] cycle ${cycle} LOCK calls: ${Object.entries(counts).map(([n, c]) => `${n} x${c}`).join(', ')}; sum of enable/disable ${fmt(lockTotal)} ms`);
+
+    // Unlock
+    const events = [];
+    const ref = {t0: 0};
+    const frames = [];
+    const timeline = new Clutter.Timeline({actor: global.stage, duration: 4000});
+    timeline.connect('new-frame', () => frames.push(probeNow()));
+    const paints = [];
+    let paintStart = 0;
+    const bp = global.stage.connect('before-paint', () => (paintStart = probeNow()));
+    const ap = global.stage.connect('after-paint', () => paints.push({at: paintStart, ms: probeNow() - paintStart}));
+    restore = probeInstrument(ref, events);
+    timeline.start();
+    await Scripting.sleep(200);
+    ref.t0 = probeNow();
+    const s = probeNow();
+    shield.deactivate(true);
+    const syncMs = probeNow() - s;
+    await Scripting.sleep(2500);
+    timeline.stop();
+    global.stage.disconnect(bp);
+    global.stage.disconnect(ap);
+    restore();
+    verifiersInj.clear();
+    shield._loginSession = loginSession;
+
+    const gaps = [];
+    for (let i = 1; i < frames.length; i++)
+        gaps.push({at: frames[i - 1] - ref.t0, ms: frames[i] - frames[i - 1]});
+    const after = gaps.filter(g => g.ms + g.at >= 0);
+    const max = after.reduce((m, g) => (g.ms > m.ms ? g : m), {ms: 0, at: 0});
+    const big = after.filter(g => g.ms > 34);
+    const sumBig = big.reduce((a, g) => a + g.ms, 0);
+    const before = gaps.filter(g => g.ms + g.at < 0).map(g => g.ms);
+    const baseline = before.length ? before.reduce((a, b) => a + b, 0) / before.length : 0;
+    results.push(`INFO  [${label}] cycle ${cycle} UNLOCK deactivate(true) sync ${fmt(syncMs)} ms; frames ${frames.length}; baseline gap ${fmt(baseline)} ms; MAX gap ${fmt(max.ms)} ms at +${fmt(max.at)}; gaps>34ms: ${big.length}, sum ${fmt(sumBig)} ms`);
+    results.push(`INFO  [${label}] cycle ${cycle} gaps>34: ${big.map(g => `+${fmt(g.at)}:${fmt(g.ms)}`).join(' ')}`);
+    results.push(`INFO  [${label}] cycle ${cycle} all gaps first 1.2s: ${after.filter(g => g.at < 1200).map(g => fmt(g.ms)).join(' ')}`);
+    const bigPaints = paints.filter(p => p.at - ref.t0 > -1 && p.ms > 10);
+    results.push(`INFO  [${label}] cycle ${cycle} paints>10ms: ${bigPaints.map(p => `+${fmt(p.at - ref.t0)}:${fmt(p.ms)}`).join(' ')}`);
+    events.sort((a, b) => a.at - b.at);
+    let enableSum = 0;
+    for (const e of events) {
+        if (e.name.startsWith('enable ') && !e.name.endsWith('(settled)'))
+            enableSum += e.ms;
+        results.push(`INFO  [${label}] cycle ${cycle} ev +${fmt(e.at)} ${fmt(e.ms)} ms ${e.name}`);
+    }
+    results.push(`INFO  [${label}] cycle ${cycle} sum of extension enable(): ${fmt(enableSum)} ms`);
+    await Scripting.sleep(2000);
+}
+
+async function probeRun() {
+    // Let the extensions settle after startup.
+    await Scripting.sleep(8000);
+    results.push(`INFO  [${PROBE}] loaded: ${[...Main.extensionManager._extensions.values()].map(e => `${e.uuid}=${e.state}`).join(', ')}`);
+    results.push(`INFO  [${PROBE}] order: ${Main.extensionManager._extensionOrder.join(', ')}`);
+    const n = Number(GLib.getenv('PROBE_CYCLES') ?? 3);
+    for (let c = 0; c < n; c++)
+        await probeCycle(c, PROBE);
+}
+// ---- end PROBE ----
+
 export async function run() {
     // GNOME's helper for these scripts quits after a while without calls,
     // and the shell then exits at once instead of shutting down as at the
@@ -3570,6 +3735,10 @@ export async function run() {
         // The session starts in the overview; begin on the desktop.
         Main.overview.hide();
         await waitFor(() => !Main.overview.visible, 4000);
+        if (PROBE) {
+            await probeRun();
+            return;
+        }
         // Extensions load a few seconds after startup (longer on a busy
         // machine), and Atelier starts its modules once BG Changer's data is in.
         await waitFor(() => Main.extensionManager.lookup(UUID)?.stateObj?.modules?.get('profiles'), 30000);
