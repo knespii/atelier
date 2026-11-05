@@ -21,6 +21,7 @@ import {COME_OUT_TIME, EAR_RADIUS, capsuleHeight} from '../core/barMetrics.js';
 import {NotchEars} from '../core/ears.js';
 import {GlassSurface} from '../core/glass.js';
 import {GlassLook} from '../core/glassMaterial.js';
+import {swapStyleClasses} from '../core/theme.js';
 import {layersOf} from '../core/vibrancy.js';
 import {switcherWidth} from '../switcherContent.js';
 import {CalendarBridge} from './calendar.js';
@@ -892,8 +893,7 @@ export class IslandModule {
             });
         }
         const [on, off] = overWindows ? [vibrant.windows, vibrant.open] : [vibrant.open, vibrant.windows];
-        island.remove_style_class_name(off.scope);
-        island.add_style_class_name(on.scope);
+        swapStyleClasses(island, [off.scope], [on.scope]);
     }
 
     _dropVibrancy() {
@@ -903,10 +903,9 @@ export class IslandModule {
         this._vibrant = null;
         this._island?.disconnectObject(vibrant);
         Main.overview.disconnectObject(vibrant);
-        for (const surface of vibrant.all) {
-            this._island?.remove_style_class_name(surface.scope);
-            surface.destroy();
-        }
+        if (this._island)
+            swapStyleClasses(this._island, vibrant.all.map(surface => surface.scope), []);
+        vibrant.all.forEach(surface => surface.destroy());
     }
 
     _setTimeout(name, delay, callback) {

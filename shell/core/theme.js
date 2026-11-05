@@ -75,6 +75,28 @@ export function paletteStylesheet(p) {
 `;
 }
 
+/**
+ * Some style classes of an actor for others, in one go. St works the style
+ * of an actor and of everything in it out anew, there and then, with each
+ * change of its classes: one class taken off and another put on restyled
+ * all of it twice.
+ *
+ * @param {St.Widget} actor
+ * @param {string[]} off - the classes it no longer has
+ * @param {string[]} on - the classes it has now (also when in off)
+ */
+export function swapStyleClasses(actor, off, on) {
+    const was = actor.get_style_class_name() ?? '';
+    const classes = was.split(/\s+/).filter(name => name && (!off.includes(name) || on.includes(name)));
+    for (const name of on) {
+        if (!classes.includes(name))
+            classes.push(name);
+    }
+    const now = classes.join(' ');
+    if (now !== was.trim().split(/\s+/).filter(Boolean).join(' '))
+        actor.set_style_class_name(now);
+}
+
 // The styles kept loaded while the screen is locked (a ThemeManager that
 // stopped for it): unloading them there and loading them again on unlock
 // restyled the whole shell twice for nothing.

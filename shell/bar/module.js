@@ -20,6 +20,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {COME_OUT_TIME, EAR_RADIUS, NOTCH_RADIUS, capsuleHeight} from '../core/barMetrics.js';
 import {GlassSurface} from '../core/glass.js';
 import {GlassLook} from '../core/glassMaterial.js';
+import {swapStyleClasses} from '../core/theme.js';
 import {ContentPage} from '../island/page.js';
 import {CompactBar} from './compact.js';
 import {ClaudeIndicator, WeatherIndicator} from './indicators.js';
@@ -224,8 +225,7 @@ export class BarModule {
         if (this._laterId)
             global.compositor.get_laters().remove(this._laterId);
         this._laterId = 0;
-        Main.panel.remove_style_class_name(CLEAN);
-        Main.panel.remove_style_class_name(CAPSULES);
+        swapStyleClasses(Main.panel, [CLEAN, CAPSULES], []);
         this._compact?.destroy();
         this._compact = null;
         this._backdrop?.destroy();
@@ -256,14 +256,10 @@ export class BarModule {
         // The island's ears, beside it on the bar (the one island has its own).
         this._look = {style, notch, glassBar, ear: notch && style !== 'island' ? EAR_RADIUS : 0};
 
-        if (style !== 'gnome' || glassBar)
-            Main.panel.add_style_class_name(CLEAN);
-        else
-            Main.panel.remove_style_class_name(CLEAN);
-        if (style === 'island' || capsules || glassBar)
-            Main.panel.add_style_class_name(CAPSULES);
-        else
-            Main.panel.remove_style_class_name(CAPSULES);
+        // (Both at once: each change of the bar's classes restyles all of it.)
+        const classes = [[CLEAN, style !== 'gnome' || glassBar], [CAPSULES, style === 'island' || capsules || glassBar]];
+        swapStyleClasses(Main.panel, classes.filter(([, on]) => !on).map(([name]) => name),
+            classes.filter(([, on]) => on).map(([name]) => name));
         // Without a background of its own, the bar shows the overview's
         // background too: the blurred wallpaper rather than GNOME's grey
         // (with the glass's grain, against banding).

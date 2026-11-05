@@ -28,6 +28,7 @@ import {
 import {paintStage} from '../core/compat.js';
 import {GlassLook} from '../core/glassMaterial.js';
 import {LiquidPaint} from '../core/liquid.js';
+import {swapStyleClasses} from '../core/theme.js';
 import {layersOf} from '../core/vibrancy.js';
 import {DesktopEditor} from './editor.js';
 import {DesktopGlass} from './glass.js';
@@ -466,13 +467,9 @@ export class DesktopModule {
     _syncLook(rebuild) {
         const style = this._desktopSettings.get_string('style');
         const glass = style === 'modern' && this._desktopSettings.get_boolean('glass') && this._glassLook.glass;
-        for (const name of ['modern', 'analogue'])
-            this._layer.remove_style_class_name(`atelier-desktop-${name}`);
-        this._layer.add_style_class_name(`atelier-desktop-${style}`);
-        if (glass)
-            this._layer.add_style_class_name('atelier-desktop-glassy');
-        else
-            this._layer.remove_style_class_name('atelier-desktop-glassy');
+        // (In one go: each change of its classes restyles every widget.)
+        swapStyleClasses(this._layer, ['atelier-desktop-modern', 'atelier-desktop-analogue', 'atelier-desktop-glassy'],
+            [`atelier-desktop-${style}`, ...glass ? ['atelier-desktop-glassy'] : []]);
         if (glass && !this._glass) {
             this._glass = new DesktopGlass(this._glassLook.look, this._glassLook.light);
             this._layer.insert_child_at_index(this._glass, 0);

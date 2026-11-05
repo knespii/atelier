@@ -25,6 +25,7 @@ import {
 import {nearGlassColor} from '../../lib/dockTheme.js';
 import {edgeReach} from '../../lib/glassLook.js';
 import {GlassSurface} from '../core/glass.js';
+import {swapStyleClasses} from '../core/theme.js';
 import {scrollDock} from './actions.js';
 import {DockHider} from './hider.js';
 import {DockItem} from './icon.js';
@@ -550,13 +551,11 @@ export class Dock extends EventEmitter {
 
     // Its type now: near windows or away from them.
     _syncVibrant() {
-        const now = this._vibrant?.[this.theming?.near ? 1 : 0] ?? null;
-        for (const surface of this._vibrant ?? []) {
-            if (surface === now)
-                this._container.add_style_class_name(surface.scope);
-            else
-                this._container.remove_style_class_name(surface.scope);
-        }
+        if (!this._vibrant || !this._container)
+            return;
+        const now = this._vibrant[this.theming?.near ? 1 : 0] ?? null;
+        const others = this._vibrant.filter(surface => surface !== now);
+        swapStyleClasses(this._container, others.map(surface => surface.scope), now ? [now.scope] : []);
     }
 
     // What its glass is over near windows: a grey as light as they most
@@ -572,10 +571,9 @@ export class Dock extends EventEmitter {
     }
 
     _dropVibrancy() {
-        for (const surface of this._vibrant ?? []) {
-            this._container?.remove_style_class_name(surface.scope);
-            surface.destroy();
-        }
+        if (this._container)
+            swapStyleClasses(this._container, (this._vibrant ?? []).map(surface => surface.scope), []);
+        this._vibrant?.forEach(surface => surface.destroy());
         this._vibrant = null;
     }
 
