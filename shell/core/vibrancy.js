@@ -33,7 +33,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {placement} from '../../lib/depth.js';
-import {frost, parseColor} from '../../lib/glassBackdrop.js';
+import {frost, frostSteps, parseColor} from '../../lib/glassBackdrop.js';
 import {FROST, dimmedLook, lookOf, resolveVariant, smallness} from '../../lib/glassLook.js';
 import {regionStats} from '../../lib/lockLook.js';
 import {rgbToHex} from '../../lib/palette.js';
@@ -43,6 +43,8 @@ import {
     vibrancyStylesheet, withBackground,
 } from '../../lib/vibrancy.js';
 import {wallpaperShown} from '../../lib/wallpaperPalette.js';
+
+import {flushHeldSwaps, replaceStylesheet} from './theme.js';
 
 Gio._promisify(Gio.File.prototype, 'read_async');
 Gio._promisify(Gio.File.prototype, 'replace_contents_bytes_async', 'replace_contents_finish');
@@ -58,6 +60,8 @@ const SAMPLE_SIDE = 640;
 const BLURRED_KEPT = 4;
 // A moment after a change, so that a burst of them is one.
 const DELAY = 200;
+// Milliseconds at most it waits for what it follows on its way: _awaited().
+const AWAIT_LONGEST = 4000;
 // A picture of the screen behind a surface (sampleStage()): so many
 // logical pixels to one of its pixels – it is blurred much more than that.
 const STAGE_SAMPLE = 4;
@@ -219,6 +223,21 @@ export async function sampleStage({x, y, width, height}) {
     };
 }
 
+// A blur a pass at a time (lib/glassBackdrop.js frostSteps()), the shell
+// drawing between the passes.
+async function stepwise(steps) {
+    for (;;) {
+        const {done, value} = steps.next();
+        if (done)
+            return value;
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise(resolve => GLib.idle_add(GLib.PRIORITY_LOW, () => {
+            resolve();
+            return GLib.SOURCE_REMOVE;
+        }));
+    }
+}
+
 // One stylesheet, loaded in place of the one before (a new file each
 // time: St keeps stylesheets by file).
 class Stylesheet {
@@ -256,8 +275,10 @@ class Stylesheet {
                 file.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
             return;
         }
-        this._unload();
-        St.ThemeContext.get_for_stage(global.stage).get_theme().load_stylesheet(file);
+        // (In one change of the theme, the old stylesheet for the new.)
+        const old = this._file;
+        replaceStylesheet(old, file);
+        old?.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
         this._file = file;
     }
 
@@ -277,7 +298,8 @@ class Stylesheet {
     _unload() {
         if (!this._file)
             return;
-        St.ThemeContext.get_for_stage(global.stage).get_theme().unload_stylesheet(this._file);
+        // (With what is held back to go with it: the palette's.)
+        replaceStylesheet(this._file, null);
         this._file.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
         this._file = null;
     }
@@ -349,6 +371,8 @@ export class VibrancyModule {
         this._serial = 0;
         this._applied = 0;
         this._timeoutId = 0;
+        this._queuedAt = 0;
+        this._loading = 0;
     }
 
     enable() {
@@ -384,6 +408,15 @@ export class VibrancyModule {
             'changed', () => this.queue(),
             'notify::scale-factor', () => this.queue(),
             this);
+        // (The shell takes its UI down as it quits, Atelier still on, and
+        // runs what was queued after: nothing is worked out on what is gone.)
+        this._uiGone = false;
+        Main.layoutManager.uiGroup.connectObject('destroy', () => {
+            this._uiGone = true;
+            if (this._timeoutId)
+                GLib.source_remove(this._timeoutId);
+            this._timeoutId = 0;
+        }, this);
         this._load();
     }
 
@@ -401,6 +434,7 @@ export class VibrancyModule {
         this._palette = null;
         this._modules.disconnectObject(this);
         Main.layoutManager.disconnectObject(this);
+        Main.layoutManager.uiGroup.disconnectObject(this);
         St.ThemeContext.get_for_stage(global.stage).disconnectObject(this);
         for (const surface of this._surfaces.values())
             surface._vibrancy = null;
@@ -486,7 +520,7 @@ export class VibrancyModule {
 
     /** Worked out anew now (what is behind a surface has just been seen). */
     refresh() {
-        if (!this._stylesheet)
+        if (!this._stylesheet || this._uiGone)
             return;
         if (this._timeoutId)
             GLib.source_remove(this._timeoutId);
@@ -496,13 +530,37 @@ export class VibrancyModule {
 
     /** Worked out anew in a moment (once for a burst of calls). */
     queue() {
-        if (this._timeoutId || !this._stylesheet)
+        if (this._timeoutId || !this._stylesheet || this._uiGone)
             return;
+        this._queuedAt = GLib.get_monotonic_time();
+        this._arm();
+    }
+
+    // Each stylesheet made anew restyles the whole shell: not while what it
+    // is worked out from is still on its way – a profile being applied, a
+    // palette for the wallpaper being worked out, the wallpaper's sample
+    // being read, the desktop's widgets on their way to their places –
+    // whose coming makes it anew again (a profile switched to: once, with
+    // all of it), unless that takes too long.
+    _arm() {
         this._timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DELAY, () => {
             this._timeoutId = 0;
+            const waited = (GLib.get_monotonic_time() - this._queuedAt) / 1000;
+            if (this._awaited() && waited < AWAIT_LONGEST) {
+                this._arm();
+                return GLib.SOURCE_REMOVE;
+            }
             this._sync();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    // (A profile switched to: its wallpaper coming in, its widgets coming
+    // and going as surfaces as they get to their places – and it restyles
+    // the shell once all of it is calm, in no animation.)
+    _awaited() {
+        return this._loading !== 0 || Boolean(this._modules.get('palette')?.pending) ||
+            Boolean(this._modules.get('desktop')?.pending) || Boolean(this._modules.get('profiles')?.applier?.busy);
     }
 
     _followPalette() {
@@ -515,6 +573,16 @@ export class VibrancyModule {
     // be read).
     async _load() {
         const serial = ++this._serial;
+        this._loading = serial;
+        try {
+            await this._loadAs(serial);
+        } finally {
+            if (this._loading === serial)
+                this._loading = 0;
+        }
+    }
+
+    async _loadAs(serial) {
         const style = this._background.get_string('picture-options');
         const path = style === 'none' ? null : wallpaperShown(this._background, this._interface);
         let sample = null;
@@ -530,7 +598,57 @@ export class VibrancyModule {
             return;
         this._sample = sample;
         this._blurred.clear();
+        await this._preblur(serial);
+        if (serial !== this._serial || !this._stylesheet)
+            return;
         this.queue();
+    }
+
+    // The sample blurred ahead as the glass blurs it on each monitor, its
+    // own and frosted, a pass at a time (a few milliseconds each): blurred
+    // in one go as the type was worked out, each stopped the shell some
+    // 60 ms.
+    async _preblur(serial) {
+        const sample = this._sample;
+        const look = this._look();
+        if (!sample || !look)
+            return;
+        const style = this._background.get_string('picture-options');
+        for (const monitor of Main.layoutManager.monitors) {
+            const size = [monitor.width, monitor.height];
+            const shown = placement(style, size, sample.picture) ?? placement('zoom', size, sample.picture);
+            for (const frosted of shown ? [false, true] : []) {
+                const {sigma, key} = this._blurKey(shown, look, frosted);
+                if (sigma <= 0 || this._blurred.has(key))
+                    continue;
+                // eslint-disable-next-line no-await-in-loop
+                const pixels = await stepwise(frostSteps(sample.pixels, sample, {sigma, saturation: 1, lift: 0}));
+                if (serial !== this._serial || !this._stylesheet || this._sample !== sample)
+                    return;
+                this._keepBlurred(key, {pixels, channels: 3, rowstride: sample.width * 3,
+                    width: sample.width, height: sample.height});
+            }
+        }
+    }
+
+    // The glass's look as the settings have it (null: solid surfaces).
+    _look() {
+        const variant = resolveVariant(this._settings.get_string('glass-variant'),
+            {highContrast: this._a11y?.get_boolean('high-contrast') ?? false});
+        return dimmedLook(lookOf(variant), this._settings.get_double('glass-dim'));
+    }
+
+    _blurKey(shown, look, frosted) {
+        const sample = this._sample;
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const sigma = Math.round(blurOf(look, frosted) * scale * sample.width / shown.width * 4) / 4;
+        return {sigma, key: `${sigma} ${sample.width}x${sample.height}`};
+    }
+
+    _keepBlurred(key, image) {
+        if (this._blurred.size >= BLURRED_KEPT)
+            this._blurred.delete(this._blurred.keys().next().value);
+        this._blurred.set(key, image);
     }
 
     // The sample blurred as the glass blurs the wallpaper on a monitor –
@@ -538,18 +656,14 @@ export class VibrancyModule {
     // kept for its sigma and size.
     _blurredFor(shown, look, frosted = false) {
         const sample = this._sample;
-        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
-        const sigma = Math.round(blurOf(look, frosted) * scale * sample.width / shown.width * 4) / 4;
-        const key = `${sigma} ${sample.width}x${sample.height}`;
+        const {sigma, key} = this._blurKey(shown, look, frosted);
         let image = this._blurred.get(key);
         if (!image) {
             const pixels = sigma > 0 ? frost(sample.pixels, sample, {sigma, saturation: 1, lift: 0}) : null;
             image = pixels
                 ? {pixels, channels: 3, rowstride: sample.width * 3, width: sample.width, height: sample.height}
                 : sample;
-            if (this._blurred.size >= BLURRED_KEPT)
-                this._blurred.delete(this._blurred.keys().next().value);
-            this._blurred.set(key, image);
+            this._keepBlurred(key, image);
         }
         return image;
     }
@@ -649,6 +763,9 @@ export class VibrancyModule {
                 // (Not once another has come meanwhile.)
                 if (this._stylesheet === stylesheet && serial === this._applied)
                     await stylesheet.set(css);
+                // (The palette's styles held back for this one go now, also
+                // when this one stays as it was.)
+                flushHeldSwaps();
             } finally {
                 veils.forEach(veil => veil.show());
             }
@@ -659,9 +776,7 @@ export class VibrancyModule {
     _sync() {
         if (!this._stylesheet)
             return;
-        const variant = resolveVariant(this._settings.get_string('glass-variant'),
-            {highContrast: this._a11y?.get_boolean('high-contrast') ?? false});
-        const look = dimmedLook(lookOf(variant), this._settings.get_double('glass-dim'));
+        const look = this._look();
         const palette = this._currentPalette();
         // (The polarity GNOME's style implies: light type in its dark style.)
         const light = this._interface.get_string('color-scheme') !== 'prefer-dark';

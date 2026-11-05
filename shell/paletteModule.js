@@ -27,6 +27,7 @@ export class PaletteModule extends Signals.EventEmitter {
         this._palette = null;
         this._timeoutId = 0;
         this._serial = 0;
+        this._working = 0;
         this._monitor = null;
         this._watched = null;
     }
@@ -34,6 +35,14 @@ export class PaletteModule extends Signals.EventEmitter {
     /** @returns {object|null} the palette in use */
     get palette() {
         return this._palette;
+    }
+
+    /**
+     * @returns {boolean} whether a palette is on its way: one to be worked
+     *   out (the wallpaper changed), or being worked out – 'changed' follows
+     */
+    get pending() {
+        return this._timeoutId !== 0 || this._working !== 0;
     }
 
     enable() {
@@ -137,6 +146,16 @@ export class PaletteModule extends Signals.EventEmitter {
 
     async _recompute() {
         const serial = ++this._serial;
+        this._working = serial;
+        try {
+            await this._recomputeAs(serial);
+        } finally {
+            if (this._working === serial)
+                this._working = 0;
+        }
+    }
+
+    async _recomputeAs(serial) {
         const wallpaper = this._currentWallpaper();
         this._watch(wallpaper);
         const palette = await paletteForWallpaper(wallpaper, readPaletteOptions(this._paletteSettings));

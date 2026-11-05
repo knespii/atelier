@@ -97,6 +97,103 @@ export function swapStyleClasses(actor, off, on) {
         actor.set_style_class_name(now);
 }
 
+// Swaps held back a moment, to be made with the next one (holdSwap()).
+const held = new Set();
+let heldTimeoutId = 0;
+// Milliseconds at most a swap is held back (longer than the type on glass
+// waits for what it follows: shell/core/vibrancy.js AWAIT_LONGEST).
+const HOLD_LONGEST = 4500;
+
+/**
+ * One of Atelier's stylesheets in place of another, as one change of the
+ * shell's theme – with the swaps held back meanwhile (holdSwap()). With
+ * each change of its stylesheets St restyles all there is, there and then,
+ * and other extensions follow each change (Blur my Shell restyles all of
+ * the shell twice more for each, for its popups and twice again for the
+ * overview): one stylesheet unloaded and another loaded was two of them.
+ * Here a theme is made anew with the stylesheets the shell's has, these
+ * for those – as GNOME makes its theme anew as its style turns light or
+ * dark (Main.loadTheme()) – and they are read again from their files:
+ * should any of them fail to be read, the old way.
+ *
+ * @param {Gio.File|null} old - the stylesheet that goes, if any
+ * @param {Gio.File|null} file - the one that comes, if any
+ */
+export function replaceStylesheet(old, file) {
+    swapStylesheets([{old, file}, ...takeHeld()]);
+}
+
+/** The swaps held back (holdSwap()) made now, by themselves. */
+export function flushHeldSwaps() {
+    const swaps = takeHeld();
+    if (swaps.length > 0)
+        swapStylesheets(swaps);
+}
+
+/**
+ * A swap of stylesheets held back a moment, to be made with the next one in
+ * one change of the theme – or by itself, at the latest after HOLD_LONGEST.
+ *
+ * @param {object} owner - its takeHeld() gives the swap ({old, file, done}),
+ *   or null for none (any more)
+ */
+export function holdSwap(owner) {
+    held.add(owner);
+    if (heldTimeoutId)
+        return;
+    heldTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOLD_LONGEST, () => {
+        heldTimeoutId = 0;
+        flushHeldSwaps();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+function takeHeld() {
+    if (heldTimeoutId)
+        GLib.source_remove(heldTimeoutId);
+    heldTimeoutId = 0;
+    const swaps = [...held].map(owner => owner.takeHeld()).filter(Boolean);
+    held.clear();
+    return swaps;
+}
+
+function swapStylesheets(swaps) {
+    const context = St.ThemeContext.get_for_stage(global.stage);
+    const theme = context.get_theme();
+    const sheets = theme.get_custom_stylesheets();
+    const going = swaps.map(({old}) => old).filter(old => old && sheets.some(sheet => sheet.equal(old)));
+    const coming = swaps.map(({file}) => file).filter(Boolean);
+    // (One by itself – a stylesheet only loaded or unloaded – is one change.)
+    let next = null;
+    if (going.length + coming.length > 1) {
+        next = new St.Theme({
+            application_stylesheet: theme.application_stylesheet,
+            theme_stylesheet: theme.theme_stylesheet,
+            default_stylesheet: theme.default_stylesheet,
+        });
+        try {
+            for (const sheet of sheets) {
+                if (!going.some(old => old.equal(sheet)))
+                    next.load_stylesheet(sheet);
+            }
+            coming.forEach(file => next.load_stylesheet(file));
+        } catch (e) {
+            console.warn(`Atelier: the shell's theme can't be made anew (${e.message}): its stylesheets swapped in turn`);
+            next = null;
+        }
+    }
+    try {
+        if (next) {
+            context.set_theme(next);
+        } else {
+            going.forEach(old => theme.unload_stylesheet(old));
+            coming.forEach(file => theme.load_stylesheet(file));
+        }
+    } finally {
+        swaps.forEach(({done}) => done?.());
+    }
+}
+
 // The styles kept loaded while the screen is locked (a ThemeManager that
 // stopped for it): unloading them there and loading them again on unlock
 // restyled the whole shell twice for nothing.
@@ -121,6 +218,8 @@ export class ThemeManager {
         // (Those kept over a lock are this one's now: replaced as any.)
         this._file = kept;
         kept = null;
+        // (Written, to be loaded with the next swap: holdSwap().)
+        this._pending = null;
     }
 
     /**
@@ -136,8 +235,11 @@ export class ThemeManager {
         const name = `shell-${hash}.css`;
         const serial = ++this._serial;
         this._wanted = name;
-        if (this._file?.get_basename() === name)
+        if (this._file?.get_basename() === name) {
+            this._drop(this._pending);
+            this._pending = null;
             return;
+        }
 
         GLib.mkdir_with_parents(this._dir, 0o755);
         // A new name each time: St caches stylesheets by file.
@@ -146,21 +248,44 @@ export class ThemeManager {
             null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
         if (serial !== this._serial || this._destroyed) {
             // Superseded – unless a newer call wants the same file, or it
-            // is the one loaded.
-            if (this._destroyed || (name !== this._wanted && name !== this._file?.get_basename()))
+            // is the one loaded, or held back to be.
+            if (this._destroyed || (name !== this._wanted && name !== this._file?.get_basename() &&
+                name !== this._pending?.get_basename()))
                 file.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
             return;
         }
 
-        const theme = St.ThemeContext.get_for_stage(global.stage).get_theme();
-        this._unload(theme);
-        theme.load_stylesheet(file);
+        // Held back a moment: the type on glass follows the palette
+        // (shell/core/vibrancy.js), and its stylesheet anew comes with
+        // these styles, in one change of the theme.
+        if (!this._pending?.equal(file))
+            this._drop(this._pending);
+        this._pending = file;
+        holdSwap(this);
+    }
+
+    /** @returns {object|null} the swap held back, now made ({old, file, done}) */
+    takeHeld() {
+        const file = this._pending;
+        if (!file)
+            return null;
+        this._pending = null;
+        const old = this._file;
         this._file = file;
+        return {old, file, done: () => old?.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {})};
+    }
+
+    // A file written that will not be loaded (not the one loaded).
+    _drop(file) {
+        if (file && !file.equal(this._file))
+            file.delete_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
     }
 
     /** @param {boolean} [keep] - the styles stay loaded, for the next one (the screen locked) */
     destroy(keep = false) {
         this._destroyed = true;
+        // (What is held back is loaded first: the styles loaded go or stay.)
+        flushHeldSwaps();
         if (keep && this._file) {
             releaseKeptStyles();
             kept = this._file;

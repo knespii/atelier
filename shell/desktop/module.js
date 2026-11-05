@@ -149,6 +149,15 @@ export class DesktopModule {
         return this._origin;
     }
 
+    /**
+     * @returns {boolean} whether the widgets are on their way: a layout of
+     *   them waiting for the shell to be calm, or flowing to where they go
+     *   (or back from the overview)
+     */
+    get pending() {
+        return Boolean(this._loadPending || this._flowing);
+    }
+
     /** @returns {boolean} whether the widgets are being edited */
     get editing() {
         return this._editor !== null;
