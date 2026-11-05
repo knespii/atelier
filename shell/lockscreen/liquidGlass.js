@@ -17,6 +17,7 @@ import GLib from 'gi://GLib';
 import {lockWallpaper, pictureState, placement} from '../../lib/depth.js';
 import {backdropKey, backdropSize, backgroundPixels, frostOf, frostSteps, parseColor, pictureArea} from '../../lib/glassBackdrop.js';
 import {lookOf, resolveVariant} from '../../lib/glassLook.js';
+import {decodeAtScale} from '../../lib/pictureDecode.js';
 
 Gio._promisify(Gio.File.prototype, 'read_async');
 Gio._promisify(Gio.File.prototype, 'replace_async');
@@ -194,8 +195,9 @@ async function frostedPixels(spec) {
     const drawn = [stored, [stored[1], stored[0]]].map(picture => placement(style, monitor, picture));
     const longest = Math.max(...drawn.map(p => Math.max(p.width * size.factor[0], p.height * size.factor[1])));
     const side = Math.max(1, Math.min(Math.max(...stored), Math.ceil(longest)));
-    let picture = await decode(spec.path, side, side, null);
-    picture = picture.apply_embedded_orientation() ?? picture;
+    // (In a process of its own: decoded here, a JPEG XL wallpaper stopped
+    // the shell a tenth of a second or more.)
+    const picture = await decodeAtScale(spec.path, side, side, null);
     const [w, h] = [picture.get_width(), picture.get_height()];
     const turned = w !== h && (w > h) !== (stored[0] > stored[1]);
     const shown = placement(style, monitor, turned ? [stored[1], stored[0]] : stored);

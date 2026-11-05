@@ -39,6 +39,7 @@ import * as notes from './notes.test.js';
 import * as notifications from './notifications.test.js';
 import * as palette from './palette.test.js';
 import * as photos from './photos.test.js';
+import * as pictureDecode from './pictureDecode.test.js';
 import * as terminal from './terminal.test.js';
 import * as profiles from './profiles.test.js';
 import * as profileTransfer from './profileTransfer.test.js';
@@ -52,7 +53,7 @@ import * as widgets from './widgets.test.js';
 const suites = {profiles, themes, thumbnails, gtkCss, migrate, palette, terminal, notifications, claudeUsage, widgets, notes, profileTransfer, slack, liquid, otherExtensions, dockMagnify, windowLiquid,
     dockGeometry, dockVisibility, dockActions, dockIndicators, dockLocations, dockTheme, dockImport, compat, lockState, steadyTime, lockLook, photos, depth,
     apca, lockColor, lockType, glyphStretch, glyphOutlines, glyphSdf, glyphAtlas, glassBackdrop, glassClock, glassLook, vibrancy,
-    controlGrid, levelCapsule, mpris, moduleMorph};
+    controlGrid, levelCapsule, mpris, moduleMorph, pictureDecode};
 
 let total = 0;
 let failures = 0;

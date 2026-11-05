@@ -37,6 +37,7 @@ import {frost, frostSteps, parseColor} from '../../lib/glassBackdrop.js';
 import {FROST, dimmedLook, lookOf, resolveVariant, smallness} from '../../lib/glassLook.js';
 import {regionStats} from '../../lib/lockLook.js';
 import {rgbToHex} from '../../lib/palette.js';
+import {decodeAtScale} from '../../lib/pictureDecode.js';
 import {sampleWallpaper} from '../../lib/thumbnails.js';
 import {
     backdropOf, pictureRegion, polarityOf, readingNeed, scopeOf, shortfallOf, steadied, surfaceRules,
@@ -46,10 +47,8 @@ import {wallpaperShown} from '../../lib/wallpaperPalette.js';
 
 import {flushHeldSwaps, replaceStylesheet} from './theme.js';
 
-Gio._promisify(Gio.File.prototype, 'read_async');
 Gio._promisify(Gio.File.prototype, 'replace_contents_bytes_async', 'replace_contents_finish');
 Gio._promisify(Gio.File.prototype, 'delete_async');
-Gio._promisify(Gio.InputStream.prototype, 'close_async');
 
 // The wallpaper's sample: so many pixels along its longer side (a 1080p
 // monitor's 3 to one): glass blurs it little now, and what is behind type
@@ -109,23 +108,21 @@ export function layersOf(...actors) {
 
 
 
-// A picture decoded small, its longer side so long, turned as its camera
-// says. (In GdkPixbuf's threads.)
-async function decode(path, side) {
-    const stream = await Gio.File.new_for_path(path).read_async(GLib.PRIORITY_LOW, null);
+// The samples taken last, by picture, as it was then: a profile switched to
+// has its wallpaper sampled as it comes and again as its palette follows.
+const SAMPLES_KEPT = 2;
+const samples = new Map();
+
+// A picture as it is now: its path, when it was last written and how large
+// it is (the wallpaper portal writes every wallpaper to the same file).
+function versionOf(path) {
     try {
-        const pixbuf = await new Promise((resolve, reject) => {
-            GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, side, side, true, null, (_, res) => {
-                try {
-                    resolve(GdkPixbuf.Pixbuf.new_from_stream_finish(res));
-                } catch (e) {
-                    reject(e);
-                }
-            });
-        });
-        return pixbuf.apply_embedded_orientation() ?? pixbuf;
-    } finally {
-        stream.close_async(GLib.PRIORITY_LOW, null).catch(() => {});
+        const info = Gio.File.new_for_path(path).query_info('time::modified,time::modified-usec,standard::size',
+            Gio.FileQueryInfoFlags.NONE, null);
+        return `${path}\n${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}` +
+            `\n${info.get_size()}`;
+    } catch {
+        return null;
     }
 }
 
@@ -151,14 +148,30 @@ function fileSize(path) {
  * @returns {Promise<object>} {pixels, channels, rowstride, width, height,
  *   picture: [width, height] as GNOME draws it}
  */
-async function samplePicture(path) {
+function samplePicture(path) {
+    const version = versionOf(path);
+    if (version === null)
+        return takeSample(path);
+    if (!samples.has(version)) {
+        const sample = takeSample(path);
+        sample.catch(() => samples.delete(version));
+        samples.set(version, sample);
+        while (samples.size > SAMPLES_KEPT)
+            samples.delete(samples.keys().next().value);
+    }
+    return samples.get(version);
+}
+
+async function takeSample(path) {
     // (A slideshow: its first picture's thumbnail, cut to 16:10 – near
     // enough for what is behind a surface.)
     if (path.toLowerCase().endsWith('.xml')) {
         const sample = await sampleWallpaper(path, SAMPLE_SIDE, Math.round(SAMPLE_SIDE / 1.6));
         return {...sample, picture: [sample.width, sample.height]};
     }
-    const [stored, pixbuf] = await Promise.all([fileSize(path), decode(path, SAMPLE_SIDE)]);
+    // (In a process of its own, turned as its camera says: decoded here, a
+    // JPEG XL wallpaper stopped the shell a tenth of a second or more.)
+    const [stored, pixbuf] = await Promise.all([fileSize(path), decodeAtScale(path, SAMPLE_SIDE, SAMPLE_SIDE)]);
     const [width, height] = [pixbuf.get_width(), pixbuf.get_height()];
     // (Turned by its camera: its stored sides the other way round.)
     const turned = width !== height && (width > height) !== (stored[0] > stored[1]);
@@ -596,8 +609,11 @@ export class VibrancyModule {
         // (Superseded, or gone meanwhile.)
         if (serial !== this._serial || !this._stylesheet)
             return;
-        this._sample = sample;
-        this._blurred.clear();
+        // (The same sample as before keeps its blurs.)
+        if (sample !== this._sample) {
+            this._sample = sample;
+            this._blurred.clear();
+        }
         await this._preblur(serial);
         if (serial !== this._serial || !this._stylesheet)
             return;
