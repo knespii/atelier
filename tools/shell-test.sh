@@ -54,6 +54,10 @@ TRAY=""
 if [ "$SUITE" = main ]; then
     TRAY=", 'ubuntu-appindicators@ubuntu.com', 'appindicatorsupport@rgcjonas.gmail.com'"
 fi
+# ATELIER_TEST_EXTENSIONS=dir:dir: other extensions installed (their
+# folders, linked) and turned on before Atelier, as in a session where
+# Atelier came last – with their own default settings.
+OTHERS=""
 # Only a shell that still has X11 (48) is told to go without it.
 NO_X11=""
 if gnome-shell --help 2>&1 | grep -q -- '--no-x11'; then
@@ -83,6 +87,11 @@ if [ -n "${ATELIER_TEST_ZIP:-}" ]; then
 else
     ln -s "$REPO" "$ROOT/data/gnome-shell/extensions/$UUID"
 fi
+for dir in $(printf '%s' "${ATELIER_TEST_EXTENSIONS:-}" | tr ':' ' '); do
+    other=$(basename "$dir")
+    ln -s "$dir" "$ROOT/data/gnome-shell/extensions/$other"
+    OTHERS="$OTHERS'$other', "
+done
 
 # The helper services the session starts (calendar, accounts, files...)
 # could outlive it; they go with it, also when the test is stopped, and so
@@ -162,7 +171,7 @@ PROFILES="[\
 
 cat > "$ROOT/config/glib-2.0/settings/keyfile" <<EOF
 [org/gnome/shell]
-enabled-extensions=['$UUID', 'user-theme@gnome-shell-extensions.gcampax.github.com'$TRAY]
+enabled-extensions=[$OTHERS'$UUID', 'user-theme@gnome-shell-extensions.gcampax.github.com'$TRAY]
 disabled-extensions=$DISABLED
 
 [org/gnome/desktop/background]
@@ -185,6 +194,11 @@ wallpaper-folder='$ROOT/data/Wallpapers'
 looks='$PROFILES'
 active-look='amber'
 EOF
+# ATELIER_TEST_SETTINGS=file: more settings, in the keyfile's own form
+# (another extension's, as a session has them).
+if [ -n "${ATELIER_TEST_SETTINGS:-}" ]; then
+    cat "$ATELIER_TEST_SETTINGS" >> "$ROOT/config/glib-2.0/settings/keyfile"
+fi
 
 status=0
 # A private runtime dir keeps the helper services this session starts away

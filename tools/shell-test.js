@@ -11107,6 +11107,449 @@ async function testDarkeningPictures(ext) {
     }
 }
 
+// What the shell restyles, and how long each takes: St works a widget's
+// style out anew – every selector of every stylesheet loaded matched
+// against it and against each widget inside it – there and then, as a
+// style class or pseudo class changes, a stylesheet comes or goes, or the
+// theme changes. Each call that took a millisecond or more, with where it
+// came from, and the main loop's stalls, by phase.
+function restyleRecorder() {
+    const records = [];
+    const stalls = [];
+    const changes = [];
+    const undo = [];
+    let depth = 0;
+    let phase = 'start';
+    let quiet = false;
+    const safe = f => {
+        try {
+            return f();
+        } catch {
+            return '?';
+        }
+    };
+    const nameOf = actor => safe(() => {
+        const classes = (actor.get_style_class_name?.() ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 3);
+        return `${actor.constructor?.name ?? '?'}${actor.name ? `#${actor.name}` : ''}${classes.map(c => `.${c}`).join('')}`;
+    });
+    // (What is said of an actor destroyed is said before.)
+    const timed = (call, what, original, before = false) => function (...args) {
+        if (quiet)
+            return original.apply(this, args);
+        const said = before ? safe(() => what(this, args)) : null;
+        const start = GLib.get_monotonic_time();
+        depth++;
+        try {
+            return original.apply(this, args);
+        } finally {
+            depth--;
+            const ms = (GLib.get_monotonic_time() - start) / 1000;
+            if (ms >= 1) {
+                records.push({phase, at: start / 1000, ms, nested: depth > 0, call,
+                    what: said ?? safe(() => what(this, args)), stack: new Error().stack});
+            }
+        }
+    };
+    const method = (proto, call, what, before = false) => {
+        const original = proto[call];
+        if (typeof original !== 'function')
+            return false;
+        proto[call] = timed(call, what, original, before);
+        undo.push(() => {
+            proto[call] = original;
+        });
+        return true;
+    };
+    // (GJS puts a GObject property on the prototype as it is first asked for.)
+    const property = (proto, prop, what) => {
+        void (prop in proto);
+        const desc = Object.getOwnPropertyDescriptor(proto, prop);
+        if (!desc?.set || !desc.configurable)
+            return false;
+        Object.defineProperty(proto, prop, {...desc, set: timed(`${prop}=`, what, desc.set)});
+        undo.push(() => Object.defineProperty(proto, prop, desc));
+        return true;
+    };
+    const toggle = sign => (actor, [name]) => `${nameOf(actor)} ${sign}${name}`;
+    const file = (_, [f]) => safe(() => f.get_basename());
+    const child = (actor, [c]) => `${nameOf(actor)} ← ${nameOf(c)}`;
+    const wrapped = [
+        method(St.Widget.prototype, 'add_style_class_name', toggle('+')),
+        method(St.Widget.prototype, 'remove_style_class_name', toggle('-')),
+        method(St.Widget.prototype, 'set_style_class_name', toggle('=')),
+        method(St.Widget.prototype, 'add_style_pseudo_class', toggle('+:')),
+        method(St.Widget.prototype, 'remove_style_pseudo_class', toggle('-:')),
+        method(St.Widget.prototype, 'set_style_pseudo_class', toggle('=:')),
+        method(St.Widget.prototype, 'set_style', (a, [s]) => `${nameOf(a)} style=${String(s).slice(0, 50)}`),
+        method(St.Theme.prototype, 'load_stylesheet', file),
+        method(St.Theme.prototype, 'unload_stylesheet', file),
+        method(St.ThemeContext.prototype, 'set_theme', () => 'theme'),
+        method(Clutter.Actor.prototype, 'add_child', child),
+        method(Clutter.Actor.prototype, 'insert_child_above', child),
+        method(Clutter.Actor.prototype, 'insert_child_below', child),
+        method(Clutter.Actor.prototype, 'insert_child_at_index', child),
+        method(Clutter.Actor.prototype, 'show', a => nameOf(a)),
+        method(Clutter.Actor.prototype, 'destroy', a => nameOf(a), true),
+        method(St.Bin.prototype, 'set_child', child),
+        property(St.Widget.prototype, 'style_class', (a, [v]) => `${nameOf(a)} =${v}`),
+        property(St.Widget.prototype, 'styleClass', (a, [v]) => `${nameOf(a)} =${v}`),
+        property(St.Widget.prototype, 'pseudo_class', (a, [v]) => `${nameOf(a)} =:${v}`),
+        property(St.Widget.prototype, 'style', (a, [v]) => `${nameOf(a)} style=${String(v).slice(0, 50)}`),
+        property(Clutter.Actor.prototype, 'visible', (a, [v]) => `${nameOf(a)} visible=${v}`),
+        property(St.Bin.prototype, 'child', child),
+    ];
+    // (The theme changed – also from C, for an accent colour, a font, an
+    // icon theme: St restyles everything first, then this hears it.)
+    const context = St.ThemeContext.get_for_stage(global.stage);
+    const changedId = context.connect('changed', () => changes.push({phase, at: GLib.get_monotonic_time() / 1000,
+        stack: new Error().stack}));
+    let last = GLib.get_monotonic_time();
+    const tickId = GLib.timeout_add(GLib.PRIORITY_HIGH, 4, () => {
+        const t = GLib.get_monotonic_time();
+        if (t - last > 40000)
+            stalls.push({phase, at: last / 1000, ms: (t - last) / 1000});
+        last = t;
+        return GLib.SOURCE_CONTINUE;
+    });
+    return {
+        records, stalls, changes, wrapped,
+        set phase(name) {
+            phase = name;
+        },
+        get phase() {
+            return phase;
+        },
+        quietly(f) {
+            quiet = true;
+            try {
+                return f();
+            } finally {
+                quiet = false;
+            }
+        },
+        stop() {
+            GLib.source_remove(tickId);
+            context.disconnect(changedId);
+            undo.reverse().forEach(f => f());
+        },
+    };
+}
+
+// Every actor under root that is so.
+function findAll(root, predicate, found = []) {
+    for (const child of root.get_children()) {
+        if (predicate(child))
+            found.push(child);
+        findAll(child, predicate, found);
+    }
+    return found;
+}
+
+// The St widgets on the stage, those mapped, and their distinct theme nodes
+// (St keeps one node for widgets alike: each is matched once).
+function styledCount() {
+    let all = 0;
+    const mapped = [];
+    const walk = actor => {
+        if (actor instanceof St.Widget) {
+            all++;
+            if (actor.mapped)
+                mapped.push(actor);
+        }
+        for (const child of actor.get_children())
+            walk(child);
+    };
+    walk(global.stage);
+    const nodes = new Set(mapped.map(widget => widget.get_theme_node()));
+    return {all, mapped: mapped.length, nodes: nodes.size};
+}
+
+// A stack trimmed to what called: no test code, short paths.
+function callers(stack, count = 6) {
+    return stack.split('\n').filter(line => line && !line.includes('tools/shell-test.js'))
+        .map(line => line.replace(/@.*atelier@knespii\.github\.io\//, '@').replace(/@resource:\/\/\/org\/gnome\/shell\//, '@gs:')
+            .replace(/@file:\/\/\/home\/[^/]+\/\.local\/share\/gnome-shell\/extensions\//, '@ext:'))
+        .slice(0, count);
+}
+
+// How long the shell takes to style itself anew as a profile and a
+// wallpaper are switched to, a window opens, is maximized and closes, the
+// overview opens and the screen locks and unlocks: each costly restyle
+// with what asked for it, into restyle.txt. (Only when asked for by name:
+// ATELIER_TEST_ONLY=testRestylePace; ATELIER_TEST_EXTRA_CSS, stylesheets
+// apart by colons – other extensions', as a session has them – loaded
+// alongside.)
+async function testRestylePace(ext) {
+    if (!ONLY?.includes('testRestylePace'))
+        return;
+    const atelier = ext.stateObj.modules.get('profiles');
+    const settings = ext.stateObj._settings;
+    const theme = () => St.ThemeContext.get_for_stage(global.stage).get_theme();
+    const out = [];
+    // As the user's session has it: the bar an island of glass with a
+    // notch, the desktop's widgets of glass, the dock, the control centre.
+    const bar = settings.get_child('bar');
+    bar.set_string('style', 'island');
+    bar.set_string('surface', 'glass');
+    bar.set_string('island-shape', 'notch');
+    bar.set_boolean('compact', true);
+    bar.set_string('sides', 'wallpaper');
+    const desktop = settings.get_child('desktop');
+    desktop.set_boolean('enabled', true);
+    desktop.set_string('style', 'modern');
+    desktop.set_boolean('glass', true);
+    desktop.set_string('widgets', JSON.stringify([
+        {id: 'clock', kind: 'clock', size: 'square', x: 0, y: 0, fine: true},
+        {id: 'calendar', kind: 'calendar', size: 'large', x: 0, y: 4, fine: true, grid: [52, 28]},
+        {id: 'github', kind: 'github', size: 'card', x: 44, y: 0, fine: true, grid: [52, 28]},
+        {id: 'photo', kind: 'photo', size: 'square', x: 4, y: 0, fine: true, grid: [34, 20]},
+        {id: 'slack', kind: 'slack', size: 'card', x: 26, y: 4, fine: true, grid: [34, 20]},
+    ]));
+    const dock = settings.get_child('dock');
+    dock.set_boolean('enabled', true);
+    dock.set_boolean('autohide', true);
+    dock.set_boolean('intellihide', true);
+    settings.get_child('control-centre').set_boolean('enabled', true);
+    await Scripting.sleep(3000);
+    await wallpapersSettled();
+
+    const probeCss = Gio.File.new_for_path(`${OUTPUT}/restyle-probe.css`);
+    probeCss.replace_contents('.atelier-restyle-probe { color: red; }\n', null, false, Gio.FileCreateFlags.NONE, null);
+    let recorder = null;
+    const wholeRestyle = label => {
+        const run = () => {
+            const t0 = GLib.get_monotonic_time();
+            theme().load_stylesheet(probeCss);
+            const t1 = GLib.get_monotonic_time();
+            theme().unload_stylesheet(probeCss);
+            const t2 = GLib.get_monotonic_time();
+            return [(t1 - t0) / 1000, (t2 - t1) / 1000];
+        };
+        const [load, unload] = recorder ? recorder.quietly(run) : run();
+        const {all, mapped, nodes} = styledCount();
+        out.push(`whole restyle, ${label}: ${load.toFixed(1)} ms to load a stylesheet, ${unload.toFixed(1)} ms to unload it ` +
+            `(${mapped} of ${all} widgets mapped, ${nodes} theme nodes)`);
+    };
+    wholeRestyle(`on the desktop, with ${theme().get_custom_stylesheets().map(f => f.get_basename()).join(', ')}`);
+    // (And without each other extension's stylesheet in turn: what its
+    // selectors add to every restyle.)
+    for (const f of theme().get_custom_stylesheets()) {
+        const path = f.get_path() ?? '';
+        const other = path.match(/extensions\/([^/]+)\//)?.[1];
+        if (!other || other === UUID)
+            continue;
+        theme().unload_stylesheet(f);
+        wholeRestyle(`without ${other}'s stylesheet`);
+        theme().load_stylesheet(f);
+    }
+    const extra = (GLib.getenv('ATELIER_TEST_EXTRA_CSS') ?? '').split(':').filter(Boolean)
+        .map(path => Gio.File.new_for_path(path));
+    extra.forEach(f => theme().load_stylesheet(f));
+    if (extra.length > 0)
+        wholeRestyle(`and ${extra.map(f => f.get_basename()).join(', ')}`);
+
+    // What a theme made anew would cost to read: every stylesheet parsed
+    // again into a theme of its own (not put on the stage).
+    {
+        const old = theme();
+        const t0 = GLib.get_monotonic_time();
+        const fresh = new St.Theme({application_stylesheet: old.application_stylesheet,
+            theme_stylesheet: old.theme_stylesheet, default_stylesheet: old.default_stylesheet});
+        const t1 = GLib.get_monotonic_time();
+        const files = old.get_custom_stylesheets();
+        files.forEach(f => fresh.load_stylesheet(f));
+        const t2 = GLib.get_monotonic_time();
+        out.push(`a theme made anew: ${((t1 - t0) / 1000).toFixed(1)} ms for GNOME's stylesheet, ` +
+            `${((t2 - t1) / 1000).toFixed(1)} ms for the ${files.length} others (${files.map(f => f.get_basename()).join(', ')})`);
+    }
+    recorder = restyleRecorder();
+    out.push(`wrapped: ${recorder.wrapped.map(w => (w ? 1 : 0)).join('')}`);
+    // (What asks the type on glass to be worked out anew, and when.)
+    const vibrancyModule = ext.stateObj.modules.get('vibrancy');
+    const asks = [];
+    const unwrapAsks = [];
+    for (const name of ['queue', 'refresh', '_sync', '_blurredFor', '_blurredPicture']) {
+        const original = vibrancyModule?.[name];
+        if (!original)
+            continue;
+        vibrancyModule[name] = function (...args) {
+            const at = GLib.get_monotonic_time();
+            try {
+                return original.apply(this, args);
+            } finally {
+                // (A stack is dear to take: not for each call that only asks.)
+                const ms = (GLib.get_monotonic_time() - at) / 1000;
+                if (!name.startsWith('_blurred') || ms >= 1)
+                    asks.push({at: at / 1000, ms, name, stack: name === 'queue' ? '' : new Error().stack});
+            }
+        };
+        unwrapAsks.push(() => delete vibrancyModule[name]);
+    }
+    const settle = async (ms = 3000) => {
+        await waitFor(() => !atelier._applier?.busy && !atelier._applier?.targetId, 20000);
+        await wallpapersSettled();
+        await Scripting.sleep(ms);
+    };
+    const phases = [];
+    const phase = async (name, f) => {
+        recorder.phase = name;
+        const start = GLib.get_monotonic_time() / 1000;
+        await f();
+        phases.push({name, start, end: GLib.get_monotonic_time() / 1000});
+        recorder.phase = 'between';
+    };
+    let locked = null;
+    try {
+        await phase('idle', () => Scripting.sleep(12000));
+        await phase('profile (dark, auto accent)', async () => {
+            await atelier._switchTo(atelier._store.get('rainbow'));
+            await settle();
+        });
+        await phase('profile (light)', async () => {
+            await atelier._switchTo(atelier._store.get('glass'));
+            await settle();
+        });
+        await phase('profile (dark, orange)', async () => {
+            await atelier._switchTo(atelier._store.get('amber'));
+            await settle();
+        });
+        await phase('wallpaper', async () => {
+            await atelier._applyWallpaper({setActive() {}, close() {}}, '/usr/share/backgrounds/gnome/fold-d.jxl');
+            await settle();
+        });
+        let window = null;
+        await phase('window opens', async () => {
+            window = await openTestWindow('Restyle pace');
+            await Scripting.sleep(2000);
+        });
+        await phase('window maximized', async () => {
+            window?.maximize(Meta.MaximizeFlags.BOTH);
+            await Scripting.sleep(2000);
+        });
+        await phase('window unmaximized', async () => {
+            window?.unmaximize(Meta.MaximizeFlags.BOTH);
+            await Scripting.sleep(2000);
+        });
+        await phase('window closes', async () => {
+            await closeTestWindows();
+            await Scripting.sleep(2000);
+        });
+        await phase('overview', async () => {
+            Main.overview.show();
+            await waitFor(() => Main.overview.visible && !Main.overview.animationInProgress, 5000);
+            await Scripting.sleep(1000);
+            Main.overview.hide();
+            await waitFor(() => !Main.overview.visible, 5000);
+            await Scripting.sleep(1500);
+        });
+        // The control centre: opened from the island, and the pointer over
+        // the island, the dock and each widget – St restyles all of what
+        // tracks it as it comes and goes.
+        const islandOf = () => ext.stateObj.modules.get('island')?.island ?? null;
+        const hovers = label => {
+            const docks = (ext.stateObj.modules.get('dock')?.docks ?? []).map(dock => dock._container).filter(Boolean);
+            const widgets = [...findAll(Main.layoutManager.uiGroup, a => a.style_class?.includes('atelier-widget ') ||
+                a.style_class?.startsWith('atelier-widget atelier-widget-'))];
+            for (const [name, actor] of [['island', islandOf()], ...docks.map(d => ['dock', d]),
+                ...widgets.map(w => [w.style_class.split(' ')[1], w])]) {
+                if (!actor?.mapped)
+                    continue;
+                const t0 = GLib.get_monotonic_time();
+                recorder.quietly(() => actor.set_hover(true));
+                const t1 = GLib.get_monotonic_time();
+                recorder.quietly(() => actor.set_hover(false));
+                const t2 = GLib.get_monotonic_time();
+                out.push(`hover ${label}, ${name}: ${((t1 - t0) / 1000).toFixed(1)} ms in, ${((t2 - t1) / 1000).toFixed(1)} ms out`);
+            }
+        };
+        hovers('on the desktop');
+        await phase('control centre opens', async () => {
+            const island = islandOf();
+            if (island)
+                await clickAt(...centerOf(island));
+            await Scripting.sleep(1500);
+        });
+        hovers('the control centre open');
+        await phase('control centre closes', async () => {
+            await pressKey(Clutter.KEY_Escape);
+            await Scripting.sleep(1500);
+        });
+        await phase('lock', async () => {
+            locked = await lockForTest();
+            await Scripting.sleep(3000);
+        });
+        wholeRestyle('locked');
+        await phase('unlock', async () => {
+            await locked.unlock();
+            locked = null;
+            await Scripting.sleep(4000);
+        });
+        wholeRestyle('on the desktop again');
+    } finally {
+        if (locked)
+            await locked.unlock();
+        recorder.stop();
+        unwrapAsks.forEach(f => f());
+        extra.forEach(f => theme().unload_stylesheet(f));
+    }
+
+    // By phase: the stalls, how much of them the calls account for, and
+    // the costliest calls with what called them.
+    const {records, stalls, changes} = recorder;
+    const top = records.filter(r => !r.nested);
+    for (const {name, start, end} of phases) {
+        const inPhase = top.filter(r => r.at >= start && r.at < end);
+        const stalled = stalls.filter(s => s.at >= start && s.at < end);
+        const sum = list => list.reduce((s, r) => s + r.ms, 0);
+        const explained = stalled.map(s => sum(inPhase.filter(r => r.at >= s.at && r.at < s.at + s.ms)));
+        out.push('', `== ${name}: ${stalled.length} stalls over 40 ms, ${sum(stalled).toFixed(0)} ms in all ` +
+            `(longest ${Math.max(0, ...stalled.map(s => s.ms)).toFixed(0)} ms), ` +
+            `${explained.reduce((a, b) => a + b, 0).toFixed(0)} ms of it in the calls below; ` +
+            `calls of 1 ms or more: ${inPhase.length}, ${sum(inPhase).toFixed(0)} ms`);
+        const byCall = new Map();
+        for (const r of inPhase)
+            byCall.set(r.call, (byCall.get(r.call) ?? 0) + r.ms);
+        out.push(`   by call: ${[...byCall].sort((a, b) => b[1] - a[1]).map(([c, ms]) => `${c} ${ms.toFixed(0)}`).join(', ')}`);
+        const themeChanges = changes.filter(c => c.at >= start && c.at < end);
+        if (themeChanges.length > 0) {
+            out.push(`   theme changed ${themeChanges.length}×: ${themeChanges.map(c => callers(c.stack, 2).join(' < ') || '(from C)').join(' | ')}`);
+        }
+        stalled.sort((a, b) => b.ms - a.ms).slice(0, 8).forEach((s, i) => out.push(`   stall ${(s.at - start).toFixed(0)} ms in: ${s.ms.toFixed(0)} ms (${explained[stalled.indexOf(s)]?.toFixed(0)} ms in calls)`));
+        for (const r of [...inPhase].sort((a, b) => b.ms - a.ms).slice(0, 14)) {
+            out.push(`   ${r.ms.toFixed(1).padStart(6)} ms  ${r.call}  ${r.what}`);
+            out.push(`             ${callers(r.stack).join(' < ')}`);
+        }
+    }
+    // All phases: by what called.
+    const sites = new Map();
+    for (const r of top) {
+        const key = `${r.call} | ${callers(r.stack, 2).join(' < ')}`;
+        const site = sites.get(key) ?? {ms: 0, count: 0, max: 0, what: r.what};
+        site.ms += r.ms;
+        site.count++;
+        site.max = Math.max(site.max, r.ms);
+        sites.set(key, site);
+    }
+    out.push('', '== by caller, all phases');
+    for (const [key, s] of [...sites].sort((a, b) => b[1].ms - a[1].ms).slice(0, 40))
+        out.push(`${s.ms.toFixed(0).padStart(6)} ms ${String(s.count).padStart(4)}× max ${s.max.toFixed(0).padStart(4)}  ${key}  [${s.what}]`);
+    GLib.file_set_contents(`${OUTPUT}/restyle.txt`, `${out.join('\n')}\n`);
+    // (And all of it in order, for a closer look.)
+    const at = t => {
+        const p = phases.find(({start, end}) => t >= start && t < end);
+        return p ? {phase: p.name, t: Math.round(t - p.start)} : {phase: 'between', t: 0};
+    };
+    GLib.file_set_contents(`${OUTPUT}/restyle.json`, JSON.stringify({
+        records: records.map(r => ({...at(r.at), ms: Math.round(r.ms * 10) / 10, nested: r.nested, call: r.call,
+            what: r.what, from: callers(r.stack, 3)})),
+        changes: changes.map(c => ({...at(c.at), from: callers(c.stack, 3)})),
+        stalls: stalls.map(s => ({...at(s.at), ms: Math.round(s.ms), abs: Math.round(s.at)})),
+        phases: phases.map(({name, start, end}) => ({name, start: Math.round(start), end: Math.round(end)})),
+        asks: asks.map(a => ({...at(a.at), ms: Math.round(a.ms * 10) / 10, name: a.name, from: callers(a.stack, 4)})),
+    }, null, 1));
+    check(true, `restyles measured (${OUTPUT}/restyle.txt)`);
+}
+
 export async function run() {
     // GNOME's helper for these scripts quits after a while without calls,
     // and the shell then exits at once instead of shutting down as at the
@@ -11235,6 +11678,7 @@ export async function run() {
         await part(testGlassComparePictures, ext);
         await part(testControlCentrePictures, ext);
         await part(testDarkeningPictures, ext);
+        await part(testRestylePace, ext);
         // (After the parts that keep the modules they started with: this
         // turns Atelier off and on.)
         await part(testLockScreen, ext);
