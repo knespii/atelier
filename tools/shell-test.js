@@ -1235,6 +1235,30 @@ async function controlCentreWired(host, fakes, at, isAt) {
     await waitFor(() => !host.animator.busy, 3000);
     check(wifi.opacity === 255 && wired.opacity === 0 && isAt('wifi', [0, 0, 340, 112]) && wifi.toggle.can_focus,
         `Ethernet disconnected: Wi-Fi back (${at('wifi')})`);
+
+    // The cable in, Ethernet turned off: Wired… in Wi-Fi's card, to turn it
+    // on from there.
+    await clickAt(...centerOf(wifi.opener));
+    await waitFor(() => host.open === 'wifi' && !host.animator.busy, 3000);
+    await Scripting.sleep(300);
+    const toWired = wifi.rows.get('to-wired');
+    check(toWired?.mapped && toWired.note.text === 'Off', `Ethernet off: Wired… in Wi-Fi's card (${toWired?.note.text})`);
+    await clickAt(...centerOf(toWired));
+    check(await waitFor(() => host.open === 'wired' && !host.animator.busy, 3000) && wired.opacity === 255 &&
+        wifi.opacity === 0 && wired.subtitle.text === 'Off', 'clicked: Wired\'s card, Off');
+    await clickAt(...centerOf(wired.toggle));
+    await waitFor(() => !host.animator.busy, 2000);
+    check(fakes.wired.on && fakes.wired.calls.at(-1) === 'on true', 'and turned on from it');
+    await pressKey(Clutter.KEY_Escape);
+    await waitFor(() => host.open === null && !host.animator.busy, 3000);
+    // (Unplugged, as it was.)
+    fakes.wired.plug(false);
+    fakes.wired.available = false;
+    fakes.wired.changed();
+    await waitFor(() => wifi.opacity === 255 && !host.animator.busy, 3000);
+    fakes.wired.available = true;
+    fakes.wired.changed();
+    await waitFor(() => !host.animator.busy, 3000);
 }
 
 // A tile's rect on the stage.

@@ -785,11 +785,14 @@ class AtelierQuickSettingsHost extends GObject.Object {
         let placeholder = '';
         if (key === 'wifi') {
             const wifi = this._adapters.wifi;
+            // A cable in, Wired not in Wi-Fi's place (turned off, or Wi-Fi
+            // asked for): to it, to turn it on or off.
+            const toWired = Boolean(this._adapters.wired?.available) && !this._wired;
             if (!wifi.on || !wifi.available) {
                 placeholder = wifi.available ? 'Wi-Fi is off. Turn it on to see networks.' : 'No Wi-Fi adapter.';
             } else {
                 // (One fewer with Wired… under them: room for it.)
-                rows = wifi.networks.slice(0, MAX_NETWORKS - (this._wifiChosen ? 1 : 0)).map(n => {
+                rows = wifi.networks.slice(0, MAX_NETWORKS - (toWired ? 1 : 0)).map(n => {
                     const connecting = this._connecting === n.id;
                     return {id: `net:${n.id}`, kind: 'network', icon: n.icon, title: n.name,
                         note: connecting ? 'Connecting…' : n.connected && this._connecting === null ? 'Connected' : '',
@@ -800,10 +803,9 @@ class AtelierQuickSettingsHost extends GObject.Object {
                 rows.push({id: 'other', kind: 'action', icon: 'list-add-symbolic', title: 'Other network…',
                     activate: () => wifi.openSettings()});
             }
-            // (Wi-Fi shown in Wired's place: back to it.)
-            if (this._wifiChosen)
+            if (toWired)
                 rows.push({id: 'to-wired', kind: 'action', icon: 'network-wired-symbolic', title: 'Wired…',
-                    activate: () => this._choose('wired')});
+                    note: this._adapters.wired.on ? 'On' : 'Off', activate: () => this._choose('wired')});
         } else if (key === 'wired') {
             const wired = this._adapters.wired;
             const wifi = this._adapters.wifi;
