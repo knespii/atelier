@@ -115,3 +115,20 @@ export function testPixelLuminance() {
     for (const rgb of [[0, 0, 0], [255, 255, 255], [10, 128, 250], [1, 2, 3], [128.4, -3, 300], [254.6, 0.5, 77]])
         assertEqual(rgbLuminance(rgb), luminance(rgbToHex(rgb)), `${rgb}`);
 }
+
+export function testNearGreyStaysGrey() {
+    // Grey-brown earth: no amber made of it, GNOME's slate for its accent.
+    for (const variant of ['vibrant', 'muted']) {
+        const palette = buildPalette({source: '#6f685d', variant});
+        assertEqual(palette.accent, 'slate', `${variant}: slate`);
+        assert(hexToOklch(palette.dark.primary)[1] <= 0.055, `${variant}: hardly a colour (${palette.dark.primary})`);
+    }
+}
+
+export function testSourcePrefersAColourOfItsOwn() {
+    // Dusky brown over most of it, a warm glow on a twentieth: the glow.
+    const pixels = image([['#251b0c', 550], ['#454550', 150], ['#34302b', 130], ['#67616b', 80], ['#c89d80', 90]]);
+    const swatches = extractSwatches(pixels, {k: 5});
+    const source = swatches[pickSource(swatches)];
+    assert(hexToOklch(source.hex)[1] >= 0.06, `a colour of its own chosen, got ${source.hex}`);
+}
