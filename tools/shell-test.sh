@@ -35,7 +35,8 @@ if [ "$SUITE" = two-monitors ]; then
     ROOT="$REPO/tests/output/shell-two-monitors"
     MONITORS="$MONITORS --virtual-monitor 1280x1024"
 fi
-# (Elsewhere when asked: out of a container, say, the repository read-only.)
+# (Elsewhere when asked: out of a container, say, the repository read-only;
+# or beside another run of this script – each needs a root of its own.)
 ROOT="${ATELIER_OUTPUT_ROOT:-$ROOT}"
 # As a distribution has it (ATELIER_SHELL_MODE=ubuntu: Ubuntu's look, and
 # its own extensions, with its dock and desktop icons turned off, as
@@ -70,6 +71,9 @@ mkdir -p "$ROOT/config/glib-2.0/settings" "$ROOT/data/gnome-shell/extensions" "$
 # end and outlived the session.)
 RUNTIME=$(mktemp -d)
 CACHE=$(mktemp -d)
+# (A display name of its own too: shells of two runs side by side never
+# take each other's.)
+WAYLAND="atelier-test-$$"
 ln -s "$REPO" "$ROOT/data/gnome-shell/extensions/$UUID"
 
 # The helper services the session starts (calendar, accounts, files...)
@@ -182,12 +186,12 @@ status=0
 # container: room for a slower machine; ATELIER_TEST_TIMEOUT, in seconds,
 # for less or more.)
 env -u XDG_SESSION_ID -u DISPLAY -u WAYLAND_SOCKET -u GNOME_KEYRING_CONTROL -u SSH_AUTH_SOCK \
-    WAYLAND_DISPLAY=atelier-test-0 XDG_RUNTIME_DIR="$RUNTIME" GVFS_DISABLE_FUSE=1 PATH="$ROOT/bin:$PATH" \
+    WAYLAND_DISPLAY="$WAYLAND" XDG_RUNTIME_DIR="$RUNTIME" GVFS_DISABLE_FUSE=1 PATH="$ROOT/bin:$PATH" \
     XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" XDG_CACHE_HOME="$CACHE" \
     CLAUDE_CONFIG_DIR="$CLAUDE" GSETTINGS_BACKEND=keyfile ATELIER_TEST_OUTPUT="$ROOT" ATELIER_TEST_SUITE="$SUITE" \
     dbus-run-session -- timeout --kill-after=5 "${ATELIER_TEST_TIMEOUT:-1500}" \
     gnome-shell --headless $MONITORS $NO_X11 $MODE \
-        --wayland-display=atelier-test-0 --force-animations \
+        --wayland-display="$WAYLAND" --force-animations \
         --automation-script="$REPO/tools/shell-test-entry.js" \
     > "$ROOT/shell.log" 2>&1 || status=$?
 

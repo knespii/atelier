@@ -45,13 +45,16 @@ const OUTPUT = GLib.getenv('ATELIER_TEST_OUTPUT');
 // 'main', 'two-monitors' (the session on two monitors) or 'dock' (only
 // the dock's checks)
 const SUITE = GLib.getenv('ATELIER_TEST_SUITE') ?? 'main';
-// Only some parts of the main suite, by name (ATELIER_TEST_ONLY=testDesktop,testNotes).
+// Only some parts of the main suite, by name (ATELIER_TEST_ONLY=testDesktop,testNotes),
+// or all but some (ATELIER_TEST_SKIP=testLockPromptPace: tools/verify.sh
+// runs those on their own).
 const ONLY = GLib.getenv('ATELIER_TEST_ONLY')?.split(',').filter(Boolean) ?? null;
+const SKIP = GLib.getenv('ATELIER_TEST_SKIP')?.split(',').filter(Boolean) ?? [];
 
 // A part of the main suite: skipped when not asked for; one that throws
 // says so, and the rest still run.
 async function part(test, ...args) {
-    if (ONLY && !ONLY.includes(test.name))
+    if ((ONLY && !ONLY.includes(test.name)) || SKIP.includes(test.name))
         return;
     // (In the log as it starts: a run that times out shows where it was.)
     console.log(`shell-test part: ${test.name} (${results.length} checks so far)`);
