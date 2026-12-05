@@ -5,8 +5,8 @@ import {dimmedLook, faceColor, lookOf} from '../lib/glassLook.js';
 import {buildPalette, hexToOklch, hexToRgb, luminance} from '../lib/palette.js';
 import {
     COLOURED, INKS, MARK_LC, POLARITY, READ_LC, REFERENCE, SLACK, backdropOf, designedOf, glassOver, inkOn, lcOf,
-    needOf, pictureRegion, polarityOf, readingNeed, scopeOf, shortfallOf, steadied, surfaceRules, vibrancyStylesheet,
-    withBackground,
+    needOf, pictureRegion, polarityOf, readingNeed, scopeOf, shortfallOf, steadied, surfaceRules, underOf,
+    vibrancyStylesheet, withBackground,
 } from '../lib/vibrancy.js';
 import {assert, assertEqual} from './util.js';
 
@@ -206,7 +206,8 @@ export function testNeeds() {
             const designed = designedOf(ink, palette);
             const need = needOf(ink, designed);
             const own = ink.kind === 'text' ? minimumLc(ink.pt * 4 / 3, ink.weight) : minimumLc(ink.px, 700);
-            const set = lcOf(designed, REFERENCE, 'light');
+            // (On its faint pills, as they are on Atelier's dark.)
+            const set = lcOf(designed, underOf(ink, REFERENCE, 'light'), 'light');
             assert(need <= own + 1e-9 && need <= set + 1e-9 && need === Math.min(own, set),
                 `${surface} ${ink.selector}: as much as its size and weight need, no more than it is set to (${need})`);
             assertEqual(needOf(ink, designed, 'dark'), set, `${ink.selector}: as dark type, as emphatic as it is set`);
@@ -268,14 +269,16 @@ export function testStaysOnDark() {
 }
 
 export function testDarkOnLight() {
-    for (const surface of ['island', 'pages', 'bar', 'dock']) {
+    for (const surface of ['island', 'pages', 'controls', 'bar', 'dock']) {
         const backdrop = on(LIGHT, REGULAR, LIGHT_STYLE);
         assertEqual(polarityFor(LIGHT, {prefer: 'dark'}, surface), 'dark', `${surface}: dark type`);
         for (const ink of INKS[surface].filter(i => ['text', 'icon', 'mark'].includes(i.kind))) {
             const shown = inkOn(ink, backdrop, 'dark', palette);
             const designed = designedOf(ink, palette);
             const need = needOf(ink, designed, 'dark');
-            const lc = shown ? lcOf(shown, backdrop.dark, 'dark') : lcOf(designed, backdrop.dark, 'dark');
+            // (On its faint pills, dark under dark type.)
+            const under = underOf(ink, backdrop.dark, 'dark');
+            const lc = shown ? lcOf(shown, under, 'dark') : lcOf(designed, under, 'dark');
             const asFarAsItGoes = shown && shown.alpha === 1 &&
                 (luminance(shown.color) < 0.001 || hexToOklch(shown.color)[0] <= COLOURED.deepest + 0.01);
             assert(lc >= need - 1 || asFarAsItGoes,
@@ -397,8 +400,10 @@ function stylesheetRules() {
     }));
 }
 
-// A colour as the stylesheet writes it: {color, alpha}.
+// A colour as the stylesheet writes it: {color, alpha}. (Over other
+// rules' !important, as important.)
 function parsed(value) {
+    value = value.replace(/\s*!important$/, '');
     const rgba = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/.exec(value);
     if (rgba) {
         const hex = rgba.slice(1, 4).map(v => Number(v).toString(16).padStart(2, '0')).join('');
@@ -430,4 +435,47 @@ export function testInksAsTheStylesheetSetsThem() {
         }
     }
     assert(checked > 40, `checked ${checked}`);
+}
+
+// The control centre: GNOME's controls, as stylesheet.css restyles them for
+// the island's glass. Over a light window, in GNOME's light style: dark
+// type, every ink reads on its faint pill – which turns dark, as faint, to
+// show – and what is on the accent stays as GNOME has it, its own type the
+// accent's (not the dark type round it). Over a dark one, as it is set.
+export function testControlCentre() {
+    const window = '#f6f6f4';
+    const backdrop = on(window, REGULAR, LIGHT_STYLE);
+    assertEqual(polarityFor(window, {prefer: 'dark'}, 'controls'), 'dark', 'over a light window, dark type');
+    assertEqual(polarityFor('#1e1e22', {prefer: 'dark'}, 'controls', LIGHT_STYLE), 'light',
+        'over a dark one, light type (in either style)');
+    assertEqual(polarityFor('#1e1e22', {prefer: 'light'}, 'controls'), 'light', 'and in the dark style');
+    const rules = surfaceRules({roots: ['.atelier-island'], scope: 's', inks: 'controls', backdrop, polarity: 'dark'},
+        palette);
+    const ruleOf = selector => rules.find(rule => rule.split(' {')[0].split(',\n').includes(selector));
+    const tile = '.atelier-island.s .atelier-cc .quick-toggle';
+    assert(ruleOf(tile)?.includes('color: rgba(0, 0, 0,'), `a tile's type dark (${ruleOf(tile)})`);
+    const pills = rules.filter(rule => rule.split(' {')[0].split(',\n').includes(tile) && rule.includes('background-color'));
+    assertEqual(pills.map(rule => rule.split('{ ')[1]), ['background-color: rgba(0, 0, 0, 0.09) !important; }'],
+        'its pill as faint, dark, over GNOME\'s own');
+    assert(ruleOf(`${tile}:checked`)?.includes('color: -st-accent-fg-color;') &&
+        rules.some(rule => rule.startsWith(`${tile}:checked`) && rule.includes('background-color: -st-accent-color !important')),
+    'a tile that is on: the accent\'s fill and type');
+    assert(rules.indexOf(ruleOf(`${tile}:checked`)) > rules.indexOf(ruleOf(tile)), 'after the rest, as specific');
+    const trough = rules.find(rule => rule.includes('-barlevel-background-color'));
+    assertEqual(trough?.split('{ ')[1], '-barlevel-background-color: rgba(0, 0, 0, 0.14); }', 'the slider\'s trough, dark');
+    const tab = ruleOf('.atelier-island.s .atelier-cc-tab:checked');
+    assert(tab?.includes('rgba(0, 0, 0'), `the tab shown on its dark pill (${tab})`);
+    // Each of its inks reads on its pill, dark under dark type.
+    for (const ink of INKS.controls.filter(i => ['text', 'icon'].includes(i.kind))) {
+        const shown = inkOn(ink, backdrop, 'dark', palette) ?? designedOf(ink, palette);
+        const lc = lcOf(shown, underOf(ink, backdrop.dark, 'dark'), 'dark');
+        assert(lc >= Math.min(needOf(ink, designedOf(ink, palette), 'dark'), READ_LC) - 1 || shown.alpha === 1,
+            `${ink.selector}: reads on its pill (Lc ${lc.toFixed(0)})`);
+    }
+    // Over the dark glass it is set for: as it is (light type on its
+    // pills as they are).
+    const dark = surfaceRules({roots: ['.atelier-island'], scope: 's', inks: 'controls',
+        backdrop: on('#141a24'), polarity: 'light'}, palette);
+    assertEqual(dark.filter(rule => rule.includes('255, 255, 255') || rule.includes('accent')), [],
+        'over the dark glass, as set');
 }
